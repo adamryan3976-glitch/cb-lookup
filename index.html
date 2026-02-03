@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>WPS CB Inventory Lookup</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Barcode Scanning Library -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/quagga/0.12.1/quagga.min.js"></script>
+    <style>
+        #interactive.viewport {
+            position: relative;
+            width: 100%;
+            height: 300px;
+            overflow: hidden;
+            border-radius: 12px;
+            background: #000;
+        }
+        #interactive.viewport video, canvas {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .drawingBuffer {
+            position: absolute;
+            top: 0;
+            left: 0;
+        }
+        /* Scanner overlay line */
+        .scanner-laser {
+            position: absolute;
+            top: 50%;
+            left: 5%;
+            width: 90%;
+            height: 2px;
+            background: rgba(255, 0, 0, 0.5);
+            box-shadow: 0 0 8px rgba(255, 0, 0, 0.8);
+            z-index: 10;
+            transform: translateY(-50%);
+            animation: laserMove 2s infinite ease-in-out;
+        }
+        @keyframes laserMove {
+            0%, 100% { top: 30%; }
+            50% { top: 70%; }
+        }
+    </style>
+</head>
+<body class="bg-slate-50 min-h-screen font-sans text-slate-900">
+
+    <div class="max-w-md mx-auto p-4">
+        <!-- Header -->
+        <header class="mb-6 text-center">
+            <h1 class="text-2xl font-bold text-blue-700">WPS CB Inventory</h1>
+            <p class="text-sm text-slate-500">Scan barcode to lookup device info</p>
+        </header>
+
+        <!-- Status & Data Loading -->
+        <div class="flex flex-col gap-2 mb-4">
+            <div id="data-status" class="p-3 rounded-lg text-center text-sm font-medium bg-blue-100 text-blue-800">
+                Initializing app...
+            </div>
+            <button onclick="fetchInventory()" class="text-xs text-blue-600 font-semibold hover:underline">
+                🔄 Sync with Spreadsheet
+            </button>
+        </div>
+
+        <!-- Scanner Container -->
+        <div class="bg-white p-4 rounded-xl shadow-md mb-6">
+            <div id="interactive" class="viewport">
+                <div class="scanner-laser"></div>
+            </div>
+            <div class="mt-4 flex gap-2">
+                <button id="toggle-scan" class="flex-1 bg-blue-600 text-white py-3 rounded-lg font-semibold active:scale-95 transition-transform">
+                    Start Scanning
+                </button>
+                <button id="manual-entry-btn" class="bg-slate-200 text-slate-700 px-4 py-3 rounded-lg font-semibold">
+                    ⌨️
+                </button>
+            </div>
+        </div>
+
+        <!-- Result Card -->
+        <div id="result-container" class="hidden animate-in fade-in slide-in-from-bottom-4 duration-300">
+            <div id="result-card" class="bg-white border-l-8 p-5 rounded-xl shadow-lg">
+                <div class="flex justify-between items-start mb-4">
+                    <h2 class="text-lg font-bold uppercase tracking-wide text-slate-500">Device Details</h2>
+                    <span id="found-badge" class="px-3 py-1 rounded-full text-xs font-bold"></span>
+                </div>
+                
+                <div class="space-y-4">
+                    <div>
+                        <label class="text-xs font-bold text-slate-400 uppercase">Serial Number</label>
+                        <p id="res-sn" class="text-xl font-mono font-bold text-slate-800"></p>
+                    </div>
+                    <div class="grid grid-cols-2 gap-4">
+                        <div>
+                            <label class="text-xs font-bold text-slate-400 uppercase">Class</label>
+                            <p id="res-class" class="text-lg font-semibold text-slate-700"></p>
+                        </div>
+                        <div>
+                            <label class="text-xs font-bold text-slate-400 uppercase">In Asset Report</label>
+                            <p id="res-asset" class="text-lg font-semibold text-slate-700"></p>
+                        </div>
+                    </div>
+                    <div class="pt-2 border-t border-slate-100">
+                        <label class="text-xs font-bold text-slate-400 uppercase">Notes</label>
+                        <p id="res-notes" class="text-slate-600 italic"></p>
+                    </div>
+                </div>
+                
+                <button onclick="resetUI()" class="mt-6 w-full py-2 border border-slate-200 text-slate-500 rounded-lg hover:bg-slate-50 transition-colors">
+                    Clear Result
+                </button>
+            </div>
+        </div>
+
+        <!-- Manual Entry Modal -->
+        <div id="manual-modal" class="fixed inset-0 bg-black/50 hidden z-50 items-center justify-center p-4">
+            <div class="bg-white w-full max-w-sm rounded-xl p-6">
+                <h3 class="text-lg font-bold mb-4">Manual Serial Lookup</h3>
+                <input type="text" id="manual-input" placeholder="Enter Serial Number" class="w-full p-3 border rounded-lg mb-4 uppercase">
+                <div class="flex gap-2">
+                    <button onclick="closeManual()" class="flex-1 py-2 text-slate-500">Cancel</button>
+                    <button onclick="handleManualSearch()" class="flex-1 py-2 bg-blue-600 text-white rounded-lg">Search</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const SHEET_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRfjfjQxrw-4rEC_rN1gPZIdn3iR_oCFDKt_q9mggWpUGjjXr-xUxZ1P35YMJulFlRXGtTjhWnjCImt/pub?gid=1217117692&single=true&output=tsv';
+        
+        let inventoryData = [];
+        let isScanning = false;
+
+        // Fetch Spreadsheet Data
+        async function fetchInventory() {
+            const statusEl = document.getElementById('data-status');
+            statusEl.textContent = "Updating data...";
+            statusEl.className = "p-3 rounded-lg text-center text-sm font-medium bg-blue-100 text-blue-800";
+            
+            try {
+                const response = await fetch(SHEET_URL + '&cache_bust=' + Date.now());
+                const text = await response.text();
+                
+                const rows = text.split('\n').map(row => row.split('\t'));
+                const headers = rows[0].map(h => h.trim().toLowerCase());
+                
+                inventoryData = rows.slice(1).map(row => {
+                    let obj = {};
+                    headers.forEach((header, i) => {
+                        obj[header] = row[i] ? row[i].trim() : '';
+                    });
+                    return obj;
+                });
+
+                statusEl.textContent = `✅ Connected: ${inventoryData.length} devices loaded`;
+                statusEl.className = "p-3 rounded-lg text-center text-sm font-medium bg-green-100 text-green-800";
+            } catch (err) {
+                console.error(err);
+                statusEl.textContent = "❌ Error loading spreadsheet data";
+                statusEl.className = "p-3 rounded-lg text-center text-sm font-medium bg-red-100 text-red-800";
+            }
+        }
+
+        // Search Inventory Logic
+        function lookupDevice(serial) {
+            if (!serial) return;
+            const cleanSerial = serial.trim().toUpperCase();
+            
+            const device = inventoryData.find(d => 
+                (d['serial number'] && d['serial number'].toUpperCase() === cleanSerial) ||
+                (d['serial'] && d['serial'].toUpperCase() === cleanSerial) ||
+                (d['sn'] && d['sn'].toUpperCase() === cleanSerial)
+            );
+
+            displayResult(cleanSerial, device);
+            if (isScanning) stopScanner();
+        }
+
+        function displayResult(serial, device) {
+            const container = document.getElementById('result-container');
+            const card = document.getElementById('result-card');
+            const badge = document.getElementById('found-badge');
+            
+            container.classList.remove('hidden');
+            document.getElementById('res-sn').textContent = serial;
+
+            if (device) {
+                card.style.borderColor = '#22c55e';
+                badge.textContent = "FOUND";
+                badge.className = "px-3 py-1 rounded-full text-xs font-bold bg-green-100 text-green-700";
+                
+                document.getElementById('res-class').textContent = device['class'] || device['room'] || 'N/A';
+                document.getElementById('res-asset').textContent = device['asset report'] || device['found'] || 'Yes';
+                document.getElementById('res-notes').textContent = device['notes'] || 'No notes available.';
+            } else {
+                card.style.borderColor = '#ef4444';
+                badge.textContent = "NOT IN LIST";
+                badge.className = "px-3 py-1 rounded-full text-xs font-bold bg-red-100 text-red-700";
+                
+                document.getElementById('res-class').textContent = 'Unknown';
+                document.getElementById('res-asset').textContent = 'No';
+                document.getElementById('res-notes').textContent = 'This serial number was not found in the inventory sheet.';
+            }
+            
+            if (window.navigator.vibrate) window.navigator.vibrate(100);
+        }
+
+        function resetUI() {
+            document.getElementById('result-container').classList.add('hidden');
+        }
+
+        // Scanner Logic
+        function startScanner() {
+            Quagga.init({
+                inputStream: {
+                    name: "Live",
+                    type: "LiveStream",
+                    target: document.querySelector('#interactive'),
+                    constraints: {
+                        facingMode: "environment"
+                    },
+                },
+                decoder: {
+                    readers: ["code_128_reader", "ean_reader", "code_39_reader"] 
+                }
+            }, function(err) {
+                if (err) {
+                    console.error(err);
+                    alert("Camera error: " + err);
+                    return;
+                }
+                Quagga.start();
+                isScanning = true;
+                document.getElementById('toggle-scan').textContent = "Stop Scanner";
+                document.getElementById('toggle-scan').classList.replace('bg-blue-600', 'bg-red-600');
+            });
+
+            Quagga.onDetected((data) => {
+                const code = data.codeResult.code;
+                if (code) {
+                    lookupDevice(code);
+                }
+            });
+        }
+
+        function stopScanner() {
+            Quagga.stop();
+            isScanning = false;
+            document.getElementById('toggle-scan').textContent = "Start Scanning";
+            document.getElementById('toggle-scan').classList.replace('bg-red-600', 'bg-blue-600');
+        }
+
+        // UI Event Listeners
+        document.getElementById('toggle-scan').addEventListener('click', () => {
+            if (isScanning) stopScanner();
+            else {
+                resetUI();
+                startScanner();
+            }
+        });
+
+        document.getElementById('manual-entry-btn').addEventListener('click', () => {
+            document.getElementById('manual-modal').classList.replace('hidden', 'flex');
+            document.getElementById('manual-input').focus();
+        });
+
+        function closeManual() {
+            document.getElementById('manual-modal').classList.replace('flex', 'hidden');
+        }
+
+        function handleManualSearch() {
+            const val = document.getElementById('manual-input').value;
+            if (val) {
+                lookupDevice(val);
+                closeManual();
+                document.getElementById('manual-input').value = '';
+            }
+        }
+
+        window.onload = fetchInventory;
+    </script>
+</body>
+</html>
